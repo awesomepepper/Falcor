@@ -16,6 +16,7 @@ target_sources(SSCRestirPass PRIVATE
     ShadeMask.cs.slang
     RestirPhaseA.cs.slang
     RestirSpatial.cs.slang
+    RestirReplay.cs.slang
     Resolve.cs.slang
 )
 

@@ -71,8 +71,11 @@ bool sscProjectPosition(float3 position, out uint2 pixel)
 
 Ray sscPrimaryRay(uint2 pixel, float2 jitter)
 {
-    float2 samplePos = float2(pixel) + jitter;
-    return gScene.camera.computeRayThinlensSubPixelRandom(samplePos, gFrameDim, float2(0.5f), float2(0.5f));
+    // computeRayThinlensSubPixelRandom already adds the subpixel offset.
+    // Passing pixel+jitter and then another 0.5 shifted every primary ray by
+    // about half a pixel to a full pixel, which locked light-edge samples onto
+    // the neighboring surface.
+    return gScene.camera.computeRayThinlensSubPixelRandom(float2(pixel), gFrameDim, jitter, float2(0.5f));
 }
 
 bool sscTraceClosest(float3 origin, float3 direction, float tMax, out HitInfo hit, out float hitT)
@@ -158,6 +161,27 @@ float sscLuminance(float3 c)
     return max(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.f);
 }
 
+bool sscHitFrontFacing(PackedHitInfo packed)
+{
+    float3 position, faceN;
+    if (!sscHitPosition(packed, position, faceN))
+        return false;
+    float3 origin = gScene.camera.getPosition();
+    float3 toCamera = origin - position;
+    if (dot(toCamera, faceN) <= 0.f)
+        return false;
+
+    // Smooth normals on the bunny can face away from the camera even when the
+    // geometric face is front-facing. Those hits make BSDF sampling fail and
+    // leave a persistent black pixel.
+    float3 viewDir = normalize(toCamera);
+    ShadingData sd;
+    HitInfo hit;
+    if (!sscLoadShadingData(packed, origin, -viewDir, sd, hit))
+        return false;
+    return dot(sd.V, sd.frame.N) > 0.f;
+}
+
 struct SSCPathResult
 {
     float3 radiance;
@@ -213,8 +237,9 @@ SSCPathResult sscTracePathFromHit(PackedHitInfo packed, uint seed, uint maxBounc
     float3 rayDir = 0;
     bool reconnectSet = false;
 
-    // FirstHit already consumed the camera-to-surface segment.
-    uint extraBounces = maxBounces > 0u ? maxBounces - 1u : 0u;
+    // PathTracer maxDiffuseBounces=N allows N diffuse scatters after the primary
+    // hit. Using maxBounces-1 left SSC one bounce short and darkened Cornell.
+    uint extraBounces = maxBounces;
     for (uint bounce = 0u; bounce < extraBounces; ++bounce)
     {
         result.radiance += throughput * (sscEvalDirect(sd, mi, sg) + sscEvalEmissive(sd, mi, sg));
@@ -274,8 +299,10 @@ SSCReservoir sscMakeReservoir(SSCPathResult path, float confidence)
 {
     SSCReservoir r = sscEmptyReservoir();
     r.radianceTarget = float4(path.radiance, path.target);
-    float ucw = path.target > 0.f ? 1.f / path.target : 0.f;
-    r.stats = float4(ucw, confidence, asfloat(path.seed), asfloat(path.target > 0.f ? kSSCReservoirValid : 0u));
+    // Primary-sample density is 1, so a newly traced canonical sample has UCW 1.
+    // Target stays in radianceTarget.w and is used only by resampling.
+    float ucw = 1.f;
+    r.stats = float4(ucw, confidence, asfloat(path.seed), asfloat(kSSCReservoirValid));
     r.reconnectPosRough = float4(path.reconnectPos, path.roughness);
     r.reconnectNormalMetal = float4(path.reconnectNormal, path.metallic);
     r.reconnectWiTrans = float4(path.reconnectWi, path.transmission);
@@ -291,7 +318,17 @@ bool sscShiftReplay(PackedHitInfo packed, uint seed, uint maxBounces, out float3
     SSCPathResult path = sscTracePathFromHit(packed, seed, maxBounces, gScene.camera.data.cameraW);
     radiance = path.radiance;
     target = path.target;
-    return target > 0.f || any(radiance > 0.f);
+    return all(isfinite(radiance)) && isfinite(target);
+}
+
+bool sscReplayShift(PackedHitInfo packed, SSCReservoir src, uint maxBounces, out float3 radiance, out float target, out float jacobian)
+{
+    jacobian = 1.f;
+    radiance = 0;
+    target = 0;
+    if (!sscReservoirIsValid(src))
+        return false;
+    return sscShiftReplay(packed, asuint(src.stats.z), maxBounces, radiance, target);
 }
 
 bool sscShiftReconnect(PackedHitInfo packed, SSCReservoir src, out float3 radiance, out float target, out float jacobian)
@@ -377,9 +414,10 @@ void sscUpdateReservoir(inout SSCReservoir reservoir, float randomValue, float3 
 void sscFinalizeReservoir(inout SSCReservoir reservoir)
 {
     float target = max(reservoir.radianceTarget.w, 0.f);
-    float confidence = max(reservoir.stats.y, 1e-6f);
     float sumWeight = max(reservoir.stats.x, 0.f);
-    reservoir.stats.x = (target > 0.f) ? (sumWeight / (confidence * target)) : 0.f;
+    // Pairwise MIS already weights each input by confidence, so the selected
+    // sample UCW is sumWeight / target. Dividing by M again darkens F*W.
+    reservoir.stats.x = (target > 0.f) ? (sumWeight / target) : 0.f;
 }
 
 float sscPairwiseMIS(float c0, float t0, float c1, float t1, float jacobian)

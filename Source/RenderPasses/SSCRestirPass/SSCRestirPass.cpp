@@ -119,6 +119,7 @@ void SSCRestirPass::recreatePrograms()
     mpShadeMaskPass = createPass("RenderPasses/SSCRestirPass/ShadeMask.cs.slang");
     mpPhaseA = createPass("RenderPasses/SSCRestirPass/RestirPhaseA.cs.slang");
     mpSpatial = createPass("RenderPasses/SSCRestirPass/RestirSpatial.cs.slang");
+    mpReplay = createPass("RenderPasses/SSCRestirPass/RestirReplay.cs.slang");
     mpResolve = createPass("RenderPasses/SSCRestirPass/Resolve.cs.slang");
 }
 
@@ -154,6 +155,7 @@ void SSCRestirPass::prepareResources(const uint2& frameDim)
     mpWorklist = mpDevice->createStructuredBuffer(sizeof(uint32_t), reservoirCount, kUavSrv);
     mpWorklistState = mpDevice->createStructuredBuffer(sizeof(uint32_t), 1, kUavSrv);
     mpReservoirScratch = mpDevice->createStructuredBuffer(sizeof(float) * 28, reservoirCount, kUavSrv);
+    mpReservoirDonor = mpDevice->createStructuredBuffer(sizeof(float) * 28, reservoirCount, kUavSrv);
     mpRadianceScratch = createTex2DArray(mpDevice.get(), frameDim.x, frameDim.y, mSlots, ResourceFormat::RGBA32Float);
     resetHistory(true);
 }
@@ -191,7 +193,7 @@ void SSCRestirPass::bindConstants(const ShaderVar& var, const uint2& frameDim)
     var["SSCConstants"]["gEdgeEpsilon"] = mEdgeEpsilon;
     var["SSCConstants"]["gMaxSampleHistory"] = mMaxSampleHistory;
     var["SSCConstants"]["gMinRayDistance"] = 1e-3f;
-    var["SSCConstants"]["gMaxConfidence"] = 16.f;
+    var["SSCConstants"]["gMaxConfidence"] = 64.f;
 }
 
 void SSCRestirPass::bindScene(RenderContext* pRenderContext, const ShaderVar& var, bool raytracing)
@@ -229,8 +231,14 @@ void SSCRestirPass::execute(RenderContext* pRenderContext, const RenderData& ren
     const auto updates = mpScene->getUpdates();
     if (is_set(updates, IScene::UpdateFlags::GeometryChanged) || is_set(updates, IScene::UpdateFlags::SceneDefinesChanged))
         resetHistory(true);
-    else if (is_set(updates, IScene::UpdateFlags::MaterialsChanged) || is_set(updates, IScene::UpdateFlags::LightIntensityChanged) ||
-             is_set(updates, IScene::UpdateFlags::LightPropertiesChanged) || is_set(updates, IScene::UpdateFlags::EnvMapChanged))
+    else if (is_set(updates, IScene::UpdateFlags::LightIntensityChanged) ||
+             is_set(updates, IScene::UpdateFlags::LightPropertiesChanged) || is_set(updates, IScene::UpdateFlags::EnvMapChanged) ||
+             is_set(updates, IScene::UpdateFlags::EmissiveMaterialsChanged))
+    {
+        // Lighting changes keep reservoirs. Unrefreshed samples re-evaluate current F.
+        mRadianceReset = true;
+    }
+    else if (is_set(updates, IScene::UpdateFlags::MaterialsChanged))
     {
         mRadianceReset = true;
         mReservoirReset = true;
@@ -338,6 +346,7 @@ void SSCRestirPass::execute(RenderContext* pRenderContext, const RenderData& ren
         auto var = bindPass(mpShadeHistogramPass, false);
         var["gMask"] = cur.mask;
         var["gRadiance"] = cur.radiance;
+        var["gReservoir"] = cur.reservoir;
         var["gGeometryRisk"] = mpGeometryRisk;
         var["gNewVisible"] = mpNewVisible;
         var["gHistogram"] = mpHistogram;
@@ -353,6 +362,7 @@ void SSCRestirPass::execute(RenderContext* pRenderContext, const RenderData& ren
         auto var = bindPass(mpShadeMaskPass, false);
         var["gMask"] = cur.mask;
         var["gRadiance"] = cur.radiance;
+        var["gReservoir"] = cur.reservoir;
         var["gGeometryRisk"] = mpGeometryRisk;
         var["gNewVisible"] = mpNewVisible;
         var["gThreshold"] = mpThreshold;
@@ -384,12 +394,23 @@ void SSCRestirPass::execute(RenderContext* pRenderContext, const RenderData& ren
         var["gShadeMask"] = mpShadeMask;
         var["gNewVisible"] = mpNewVisible;
         var["gReservoirIn"] = mpReservoirScratch;
+        var["gReservoirDonor"] = mpReservoirDonor;
         var["gReservoirOut"] = cur.reservoir;
         var["gWorklist"] = mpWorklist;
         var["gWorklistState"] = mpWorklistState;
+        pRenderContext->copyResource(mpReservoirDonor.get(), cur.reservoir.get());
         pRenderContext->copyResource(mpRadianceScratch.get(), cur.radiance.get());
         mpSpatial->execute(pRenderContext, workThreads, 1);
         pRenderContext->copyResource(cur.radiance.get(), mpRadianceScratch.get());
+    }
+    {
+        auto var = bindPass(mpReplay, true);
+        var["gMask"] = cur.mask;
+        var["gFirstHit"] = cur.firstHit;
+        var["gRadiance"] = cur.radiance;
+        var["gShadeMask"] = mpShadeMask;
+        var["gReservoir"] = cur.reservoir;
+        mpReplay->execute(pRenderContext, frameDim.x, frameDim.y);
     }
     {
         auto var = bindPass(mpResolve, false);

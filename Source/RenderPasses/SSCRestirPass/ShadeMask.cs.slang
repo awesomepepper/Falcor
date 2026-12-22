@@ -2,6 +2,7 @@
 
 RWTexture2D<uint> gMask;
 RWTexture2DArray<float4> gRadiance;
+RWStructuredBuffer<SSCReservoir> gReservoir;
 RWTexture2D<uint> gGeometryRisk;
 RWTexture2D<uint> gNewVisible;
 RWTexture2D<uint4> gThreshold;
@@ -30,12 +31,22 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint selected = requiredRefresh(pixel, visible);
     uint4 cutoff = gThreshold[uint2(0, 0)];
     uint optional = visible & ~selected;
+    uint remain = optional;
+    while (remain != 0u)
+    {
+        uint slot = firstbitlow(remain);
+        remain &= remain - 1u;
+        if (!sscReservoirIsValid(gReservoir[sscReservoirIndex(pixel, slot)]))
+            selected |= 1u << slot;
+    }
+    optional = visible & ~selected;
     while (optional != 0u)
     {
         uint slot = firstbitlow(optional);
         optional &= optional - 1u;
-        float count = gMaterialFeedback != 0u ? gRadiance[uint3(pixel, slot)].a : 0.f;
-        uint bin = gMaterialFeedback != 0u ? sscRefreshBin(count) : 1u;
+        // Optional refresh uses one value-independent bin. The threshold pass
+        // spends the remaining budget with an independent dither.
+        uint bin = 1u;
         if (bin < cutoff.x || (bin == cutoff.x && sscDither(pixel, slot) < asfloat(cutoff.y)))
             selected |= 1u << slot;
     }

@@ -28,7 +28,10 @@ void main(uint3 tid : SV_DispatchThreadID)
     float3 missDir = sscPrimaryRay(pixel, float2(0.5f)).dir;
     SSCPathResult canonical = sscTracePathFromHit(packed, seed, gMaxBounces, missDir);
     SSCReservoir current = sscMakeReservoir(canonical, 1.f);
-    current.stats.x = 1.f; // sumWeight before finalize
+    // Streaming RIS: a canonical sample has M=1 and W=1, so its weight is the target.
+    float currentTarget = max(current.radianceTarget.w, 0.f);
+    float sumWeight = currentTarget;
+    float mergedM = 1.f;
 
     bool newlyVisible = (gNewVisible[pixel] & (1u << slot)) != 0u;
     if (gHistoryValid != 0u && !newlyVisible)
@@ -39,18 +42,16 @@ void main(uint3 tid : SV_DispatchThreadID)
             float3 shiftedRadiance;
             float shiftedTarget;
             float jacobian;
-            bool shifted = sscHybridShift(packed, history, gMaxBounces, shiftedRadiance, shiftedTarget, jacobian);
-            float currentConf = 1.f;
-            float historyConf = max(history.stats.y, 0.f);
-            float currentMIS = sscPairwiseMIS(currentConf, current.radianceTarget.w, historyConf, shifted ? shiftedTarget : 0.f, jacobian);
-            current.stats.x = currentMIS * max(current.radianceTarget.w, 0.f);
-
+            bool shifted = sscReplayShift(packed, history, gMaxBounces, shiftedRadiance, shiftedTarget, jacobian);
             if (shifted)
             {
-                float historyMIS = sscPairwiseMIS(historyConf, shiftedTarget, currentConf, current.radianceTarget.w, 1.f);
-                float weight = historyMIS * shiftedTarget * max(history.stats.x, 0.f) * jacobian;
+                float historyM = max(history.stats.y, 1.f);
+                float historyW = max(history.stats.x, 0.f);
+                // Previous reservoir weight is target * W * M. Temporal replay is identity,
+                // so the same form stays unbiased and does not brighten over frames.
+                float weight = max(shiftedTarget, 0.f) * historyW * historyM * max(jacobian, 0.f);
                 float rnd = sscDither(pixel, slot + 19u);
-                if (current.stats.x + weight > 0.f && rnd * (current.stats.x + weight) >= current.stats.x)
+                if (sumWeight + weight > 0.f && rnd * (sumWeight + weight) >= sumWeight)
                 {
                     current.radianceTarget = float4(shiftedRadiance, shiftedTarget);
                     current.stats.z = history.stats.z;
@@ -60,13 +61,16 @@ void main(uint3 tid : SV_DispatchThreadID)
                     current.reconnectThpInstance = history.reconnectThpInstance;
                     current.reconnectPrimBary = history.reconnectPrimBary;
                 }
-                current.stats.x += weight;
-                current.stats.y = min(currentConf + historyConf, gMaxConfidence);
+                sumWeight += weight;
+                mergedM = 1.f + historyM;
             }
         }
     }
 
-    sscFinalizeReservoir(current);
+    float selectedTarget = max(current.radianceTarget.w, 0.f);
+    // Divide by the uncapped sample count. Clamping M while still adding a new
+    // canonical sample made W too large once history reached gMaxConfidence.
+    current.stats.x = (selectedTarget > 0.f && mergedM > 0.f) ? (sumWeight / (selectedTarget * mergedM)) : 0.f;
+    current.stats.y = min(mergedM, gMaxConfidence);
     gReservoirOut[sscReservoirIndex(pixel, slot)] = current;
-    // Keep previous radiance until spatial reuse writes the filtered estimate.
 }

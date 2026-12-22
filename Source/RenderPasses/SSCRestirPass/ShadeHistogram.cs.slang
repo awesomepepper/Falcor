@@ -2,6 +2,7 @@
 
 RWTexture2D<uint> gMask;
 RWTexture2DArray<float4> gRadiance;
+RWStructuredBuffer<SSCReservoir> gReservoir;
 RWTexture2D<uint> gGeometryRisk;
 RWTexture2D<uint> gNewVisible;
 RWTexture2D<uint> gHistogram;
@@ -31,16 +32,20 @@ void main(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         uint mask = gMask[pixel];
         uint visible = sscVisible(mask);
         uint required = requiredRefresh(pixel, visible);
-        InterlockedAdd(bins[0], countbits(required));
         uint optional = visible & ~required;
-        while (optional != 0u)
+        uint invalid = 0u;
+        uint remain = optional;
+        while (remain != 0u)
         {
-            uint slot = firstbitlow(optional);
-            optional &= optional - 1u;
-            float count = gMaterialFeedback != 0u ? gRadiance[uint3(pixel, slot)].a : 0.f;
-            uint bin = gMaterialFeedback != 0u ? sscRefreshBin(count) : 1u;
-            InterlockedAdd(bins[bin], 1u);
+            uint slot = firstbitlow(remain);
+            remain &= remain - 1u;
+            if (!sscReservoirIsValid(gReservoir[sscReservoirIndex(pixel, slot)]))
+                invalid |= 1u << slot;
         }
+        required |= invalid;
+        optional &= ~invalid;
+        InterlockedAdd(bins[0], countbits(required));
+        InterlockedAdd(bins[1], countbits(optional));
     }
 
     GroupMemoryBarrierWithGroupSync();

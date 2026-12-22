@@ -61,6 +61,7 @@ private:
     ref<Buffer> mpWorklist;
     ref<Buffer> mpWorklistState;
     ref<Buffer> mpReservoirScratch;
+    ref<Buffer> mpReservoirDonor;
     ref<Texture> mpRadianceScratch;
 
     ref<ComputePass> mpReproject;
@@ -74,6 +75,7 @@ private:
     ref<ComputePass> mpShadeMaskPass;
     ref<ComputePass> mpPhaseA;
     ref<ComputePass> mpSpatial;
+    ref<ComputePass> mpReplay;
     ref<ComputePass> mpResolve;
 
     uint32_t mSlots = 12;

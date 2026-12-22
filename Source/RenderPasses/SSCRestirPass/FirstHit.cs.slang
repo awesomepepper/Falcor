@@ -7,13 +7,55 @@ RWStructuredBuffer<SSCReservoir> gReservoir;
 RWTexture2D<uint2> gAnalysis;
 RWTexture2D<uint> gNewVisible;
 
+bool sscTracePrimarySample(uint2 pixel, uint slot, out HitInfo hit)
+{
+    float hitT;
+    hit = HitInfo();
+    HitInfo backHit = HitInfo();
+    // Keep the stored sample on the surface that the pixel center sees.
+    // A jittered ray can land on a neighboring light or ceiling triangle and
+    // then stay frozen there for the rest of a static sequence.
+    Ray centerRay = sscPrimaryRay(pixel, float2(0.5f, 0.5f));
+    HitInfo centerHit;
+    if (sscTraceClosest(centerRay.origin, centerRay.dir, centerRay.tMax, centerHit, hitT))
+    {
+        if (sscHitFrontFacing(centerHit.pack()))
+        {
+            hit = centerHit;
+            return true;
+        }
+        backHit = centerHit;
+    }
+
+    // Cover silhouette pixels whose center ray misses, and recover a
+    // camera-facing hit when the center hit has a back-facing shading normal.
+    for (uint attempt = 0u; attempt < 4u; ++attempt)
+    {
+        float2 jitter = clamp(sscHalton32(pixel, slot + attempt * 17u), 0.01f, 0.99f);
+        Ray ray = sscPrimaryRay(pixel, jitter);
+        HitInfo candidate;
+        if (!sscTraceClosest(ray.origin, ray.dir, ray.tMax, candidate, hitT))
+            continue;
+        if (sscHitFrontFacing(candidate.pack()))
+        {
+            hit = candidate;
+            return true;
+        }
+        backHit = candidate;
+    }
+
+    if (backHit.isValid())
+    {
+        hit = backHit;
+        return true;
+    }
+    return false;
+}
+
 void sscStoreNewSample(uint2 pixel, uint slot, inout uint mask, inout uint newVisible)
 {
-    float2 jitter = clamp(sscHalton32(pixel, slot), 0.01f, 0.99f);
-    Ray ray = sscPrimaryRay(pixel, jitter);
     HitInfo hit;
-    float hitT;
-    sscTraceClosest(ray.origin, ray.dir, ray.tMax, hit, hitT);
+    sscTracePrimarySample(pixel, slot, hit);
     gFirstHit[uint3(pixel, slot)] = hit.pack();
     gRadiance[uint3(pixel, slot)] = 0;
     gReservoir[sscReservoirIndex(pixel, slot)] = sscEmptyReservoir();
@@ -40,7 +82,8 @@ bool sscValidateSample(uint2 pixel, uint slot, inout PackedHitInfo packed, out b
         if (targetDistance <= gMinRayDistance)
             return false;
         dir = normalize(toTarget);
-        tMax = 1.f + gVisibilityEpsilon + gMinRayDistance / targetDistance;
+        // dir is normalized, so tMax is a world-space distance to the cached hit.
+        tMax = targetDistance * (1.f + gVisibilityEpsilon) + gMinRayDistance;
     }
     else
     {
@@ -55,6 +98,8 @@ bool sscValidateSample(uint2 pixel, uint slot, inout PackedHitInfo packed, out b
 
     if (!cached.isValid())
         return !found;
+    if (!sscHitFrontFacing(packed))
+        return false;
     if (!found)
         return false;
     if (cached.getType() != HitType::Triangle || traced.getType() != HitType::Triangle)
@@ -123,6 +168,16 @@ void main(uint3 tid : SV_DispatchThreadID)
             traceMask |= occupied;
     }
 
+    uint visibleMiss = sscVisible(mask);
+    while (visibleMiss != 0u)
+    {
+        uint slot = firstbitlow(visibleMiss);
+        visibleMiss &= visibleMiss - 1u;
+        PackedHitInfo visiblePacked = gFirstHit[uint3(pixel, slot)];
+        if (!HitInfo(visiblePacked).isValid() || !sscHitFrontFacing(visiblePacked))
+            traceMask |= 1u << slot;
+    }
+
     uint raysUsed = 0u;
     while (traceMask != 0u)
     {
@@ -149,11 +204,18 @@ void main(uint3 tid : SV_DispatchThreadID)
                 mask = sscSetInvisible(mask, slot);
                 if (sscVisible(mask) == 0u && hasReplacement)
                 {
-                    gFirstHit[uint3(pixel, slot)] = replacement;
-                    gRadiance[uint3(pixel, slot)] = 0;
-                    gReservoir[sscReservoirIndex(pixel, slot)] = sscEmptyReservoir();
-                    mask = sscSetVisible(mask, slot);
-                    newVisible |= 1u << slot;
+                    if (HitInfo(replacement).isValid() && sscHitFrontFacing(replacement))
+                    {
+                        gFirstHit[uint3(pixel, slot)] = replacement;
+                        gRadiance[uint3(pixel, slot)] = 0;
+                        gReservoir[sscReservoirIndex(pixel, slot)] = sscEmptyReservoir();
+                        mask = sscSetVisible(mask, slot);
+                        newVisible |= 1u << slot;
+                    }
+                    else
+                    {
+                        sscStoreNewSample(pixel, slot, mask, newVisible);
+                    }
                 }
             }
         }
